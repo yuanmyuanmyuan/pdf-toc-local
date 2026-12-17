@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -42,7 +43,12 @@ from pdf_toc_local.llm_client import (
 from pdf_toc_local.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR_VERSION, TOC_OCR_VERSION, build_ocr
 from pdf_toc_local.page_map import build_page_map
 from pdf_toc_local.toc_apply import apply_toc, parse_toc_markdown
-from pdf_toc_local.toc_recognition import recognize_front_matter_toc, recognize_two_stage
+from pdf_toc_local.toc_recognition import (
+    extract_stage1_toc_results,
+    finalize_stage2_toc_review,
+    recognize_front_matter_toc,
+    recognize_two_stage,
+)
 from pdf_toc_local.toc_scan import (
     keep_first_candidates_per_consecutive_run,
     scan_toc_candidate_pages,
@@ -823,7 +829,15 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _process_pdf(self, working_pdf: Path, out_pdf: Path, work_dir: Path, page_count: int, threshold: int) -> str:
+    def _process_pdf(
+        self,
+        working_pdf: Path,
+        out_pdf: Path,
+        work_dir: Path,
+        page_count: int,
+        threshold: int,
+        finalize_pool: ThreadPoolExecutor | None = None,
+    ) -> str | Future[str]:
         def log(msg: str) -> None:
             self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
 
@@ -1110,39 +1124,17 @@ class App(tk.Tk):
             if "physical_page" in row
         }
         reextracted_two_stage = False
+        actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
         if fallback_reason:
-            toc_reply, actual_toc_pages = recognize_front_matter_toc(toc_images, work_dir, call_llm)
-            toc_start_idx = actual_toc_pages[0] - 1
-            toc_end_idx = actual_toc_pages[-1] - 1
-            fallback_lines = [
-                ln for ln in extract_toc_block(toc_reply).splitlines() if ln.strip()
-            ]
-            if len(actual_toc_pages) >= 4 and len(fallback_lines) < len(actual_toc_pages) * 12:
-                page_to_img = {idx + 1: img for idx, img in enumerate(toc_images)}
-                selected_toc_images = [
-                    page_to_img[p] for p in actual_toc_pages if p in page_to_img
-                ]
-                if len(selected_toc_images) == len(actual_toc_pages):
-                    log(
-                        f"[目录兜底] 检测到多页目录({len(actual_toc_pages)}页)单次仅提取 {len(fallback_lines)} 行，"
-                        "自动切换为两阶段分组并发提取完整详目"
-                    )
-                    toc_reply = self._recognize_toc_images(
-                        selected_toc_images,
-                        "",
-                        work_dir,
-                        call_llm,
-                        call_content_llm,
-                        page_densities=page_densities,
-                    )
-                    reextracted_two_stage = True
+            reextracted_two_stage = True
+            log(f"[目录兜底] 直接使用一阶段目录提取后端处理物理页 {actual_toc_pages[0]}-{actual_toc_pages[-1]}")
             (work_dir / "toc_fallback.json").write_text(
                 json.dumps(
                     {
                         "触发原因": fallback_reason,
                         "正文首页": body_start_physical,
-                        "发送物理页码": list(range(1, body_start_physical)),
-                        "状态": "两阶段补全完成" if reextracted_two_stage else "识别完成",
+                        "发送物理页码": actual_toc_pages,
+                        "状态": "一阶段本地/并发兜底完成",
                         "实际目录物理页码": actual_toc_pages,
                     },
                     ensure_ascii=False,
@@ -1150,71 +1142,111 @@ class App(tk.Tk):
                 ),
                 encoding="utf-8",
             )
-            if not reextracted_two_stage:
-                log(f"[目录兜底] 实际目录页={actual_toc_pages}，直接使用视觉模型整理结果")
         else:
-            actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
             log(f"[目录] pages={toc_start_idx + 1}-{toc_end_idx + 1}, images={len(toc_images)}")
-            toc_reply = self._recognize_toc_images(
-                toc_images,
-                "",
-                work_dir,
-                call_llm,
-                call_content_llm,
-                page_densities=page_densities,
-            )
-        ensure_not_stopped()
-        toc_text = extract_toc_block(toc_reply)
-        if not toc_text.strip():
-            raise RuntimeError("目录块为空")
-        toc_md = work_dir / "toc_clean.md"
-        toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
-        toc_items = parse_toc_markdown(toc_md)
-        if not toc_items:
-            raise RuntimeError("无法解析目录Markdown")
 
-        tmp_out = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
-        if tmp_out.exists():
-            tmp_out.unlink()
-        try:
-            apply_toc(
-                pdf_path=working_pdf,
-                toc_items=toc_items,
-                output_pdf=tmp_out,
-                offset=page_offset,
-                page_map_path=page_map_path,
-            )
-            tmp_out.replace(out_pdf)
-            review_summary = work_dir / "toc_review_summary.md"
-            if review_summary.exists():
-                shutil.copy2(review_summary, out_pdf.with_suffix(out_pdf.suffix + ".toc_summary.md"))
-        except Exception:
-            if tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except Exception:
-                    pass
-            raise
-
-        _write_text(
-            work_dir / "process_meta.txt",
-            [
-                f"source={working_pdf}",
-                f"output={out_pdf}",
-                f"page_count={page_count}",
-                f"toc_threshold={threshold}",
-                f"toc_start={toc_start_idx + 1}",
-                f"toc_end={toc_end_idx + 1}",
-                f"toc_start_candidates={candidate_physical_pages}",
-                f"toc_method={'front_matter_fallback_two_stage' if (fallback_reason and reextracted_two_stage) else ('front_matter_fallback' if fallback_reason else 'candidate_two_stage')}",
-                f"toc_physical_pages={actual_toc_pages}",
-                f"page_map={page_map_path.name}",
-                f"body_start={body_start_physical}",
-                f"page_offset={page_offset}",
-                f"toc_items={len(toc_items)}",
-            ],
+        stage1_results = self._extract_stage1_toc_images(
+            toc_images,
+            work_dir,
+            call_llm,
+            page_densities=page_densities,
         )
-        return f"toc_items={len(toc_items)}, page_map={page_map_path.name}, offset={page_offset}"
+        ensure_not_stopped()
+
+        def _finalize_book() -> str:
+            toc_reply = finalize_stage2_toc_review(stage1_results, work_dir, call_content_llm)
+            ensure_not_stopped()
+            toc_text = extract_toc_block(toc_reply)
+            if not toc_text.strip():
+                raise RuntimeError("目录块为空")
+            toc_md = work_dir / "toc_clean.md"
+            toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
+            toc_items = parse_toc_markdown(toc_md)
+            if not toc_items:
+                raise RuntimeError("无法解析目录Markdown")
+
+            tmp_out = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
+            if tmp_out.exists():
+                tmp_out.unlink()
+            try:
+                apply_toc(
+                    pdf_path=working_pdf,
+                    toc_items=toc_items,
+                    output_pdf=tmp_out,
+                    offset=page_offset,
+                    page_map_path=page_map_path,
+                )
+                tmp_out.replace(out_pdf)
+                review_summary = work_dir / "toc_review_summary.md"
+                if review_summary.exists():
+                    shutil.copy2(review_summary, out_pdf.with_suffix(out_pdf.suffix + ".toc_summary.md"))
+            except Exception:
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink()
+                    except Exception:
+                        pass
+                raise
+
+            _write_text(
+                work_dir / "process_meta.txt",
+                [
+                    f"source={working_pdf}",
+                    f"output={out_pdf}",
+                    f"page_count={page_count}",
+                    f"toc_threshold={threshold}",
+                    f"toc_start={toc_start_idx + 1}",
+                    f"toc_end={toc_end_idx + 1}",
+                    f"toc_start_candidates={candidate_physical_pages}",
+                    f"toc_method={'front_matter_fallback_two_stage' if (fallback_reason and reextracted_two_stage) else ('front_matter_fallback' if fallback_reason else 'candidate_two_stage')}",
+                    f"toc_physical_pages={actual_toc_pages}",
+                    f"page_map={page_map_path.name}",
+                    f"body_start={body_start_physical}",
+                    f"page_offset={page_offset}",
+                    f"toc_items={len(toc_items)}",
+                ],
+            )
+            return f"toc_items={len(toc_items)}, page_map={page_map_path.name}, offset={page_offset}"
+
+        if finalize_pool is not None:
+            return finalize_pool.submit(_finalize_book)
+        return _finalize_book()
+
+    def _extract_stage1_toc_images(
+        self,
+        toc_images: list[Path],
+        work_dir: Path,
+        call_llm: Callable[[str, str, list[Path]], str],
+        page_densities: dict[int, int] | None = None,
+    ) -> list[tuple[int, int, str]]:
+        raw_workers = getattr(self, "_max_workers", 10)
+        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 10
+        backend = str(getattr(self, "_stage1_backend", "local_vl") or "local_vl").strip().lower()
+        local_vl_extractor = None
+        if backend == "local_vl":
+            from pdf_toc_local.local_vl import extract_toc_page_local_vl
+
+            local_vl_extractor = extract_toc_page_local_vl
+            self.after(
+                0,
+                self.append_log,
+                f"[两阶段目录识别] 共 {len(toc_images)} 页，使用本地 PaddleOCR-VL-1.8 逐页提取（自动双栏拆栏）",
+            )
+        else:
+            self.after(
+                0,
+                self.append_log,
+                f"[两阶段目录识别] 共 {len(toc_images)} 页，按密度拆为最多 {workers} 个连续页码组并发请求",
+            )
+        return extract_stage1_toc_results(
+            toc_images=toc_images,
+            work_dir=work_dir,
+            call_llm=call_llm,
+            max_workers=workers,
+            max_attempts=3,
+            page_densities=page_densities,
+            local_vl_extractor=local_vl_extractor,
+        )
 
     def _recognize_toc_images(
         self,
@@ -1537,31 +1569,52 @@ def _run_cli(args: argparse.Namespace) -> int:
     retain = not args.no_keep_intermediates
     runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
     failed = 0
-    for idx, pdf in enumerate(pdfs, 1):
-        rel_path = str(pdf.relative_to(base_dir))
-        print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
-        try:
-            page_count = pdf_page_count(pdf)
-            toc_count, numeric_toc_count = toc_item_stats(pdf)
-            needs_proc = args.force or toc_count == 0 or (numeric_toc_count >= 20 and numeric_toc_count / max(1, toc_count) >= 0.8)
-            if not needs_proc:
-                print(f"[跳过] {pdf.name}: 已有正常目录（{toc_count} 条），如需重做请加 --force", flush=True)
-                continue
+    use_async_s2 = len(pdfs) >= 2
+    finalize_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lineB-s2-write") if use_async_s2 else None
+    pending_finalizers: list[tuple[Path, Path, Path, float, Future[str]]] = []
+    try:
+        for idx, pdf in enumerate(pdfs, 1):
+            rel_path = str(pdf.relative_to(base_dir))
+            print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
+            try:
+                page_count = pdf_page_count(pdf)
+                toc_count, numeric_toc_count = toc_item_stats(pdf)
+                needs_proc = args.force or toc_count == 0 or (numeric_toc_count >= 20 and numeric_toc_count / max(1, toc_count) >= 0.8)
+                if not needs_proc:
+                    print(f"[跳过] {pdf.name}: 已有正常目录（{toc_count} 条），如需重做请加 --force", flush=True)
+                    continue
 
-            out_pdf = output_pdf_path(out_root, rel_path)
-            out_pdf.parent.mkdir(parents=True, exist_ok=True)
-            work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
-            work_dir.mkdir(parents=True, exist_ok=True)
+                out_pdf = output_pdf_path(out_root, rel_path)
+                out_pdf.parent.mkdir(parents=True, exist_ok=True)
+                work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+                work_dir.mkdir(parents=True, exist_ok=True)
 
-            t0 = time.perf_counter()
-            result = runner._process_pdf(pdf, out_pdf, work_dir, page_count, 20)
-            elapsed = time.perf_counter() - t0
-            if not retain:
-                shutil.rmtree(work_dir, ignore_errors=True)
-            print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
-        except Exception as exc:
-            failed += 1
-            print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                t0 = time.perf_counter()
+                res_or_fut = runner._process_pdf(pdf, out_pdf, work_dir, page_count, 20, finalize_pool=finalize_pool)
+                if isinstance(res_or_fut, Future):
+                    pending_finalizers.append((pdf, out_pdf, work_dir, t0, res_or_fut))
+                else:
+                    elapsed = time.perf_counter() - t0
+                    if not retain:
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                    print(f"[成功] {pdf.name} -> {out_pdf} ({res_or_fut}, {elapsed:.1f}s)", flush=True)
+            except Exception as exc:
+                failed += 1
+                print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+        for pdf, out_pdf, work_dir, t0, fut in pending_finalizers:
+            try:
+                result = fut.result()
+                elapsed = time.perf_counter() - t0
+                if not retain:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
+            except Exception as exc:
+                failed += 1
+                print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    finally:
+        if finalize_pool is not None:
+            finalize_pool.shutdown(wait=True)
 
     return 1 if failed else 0
 

@@ -516,17 +516,16 @@ def _build_density_balanced_groups(
     return groups
 
 
-def recognize_two_stage(
+def extract_stage1_toc_results(
     toc_images: list[Path],
     work_dir: Path,
     call_llm: Callable[[str, str, list[Path]], str],
-    call_content_llm: Callable[[str, str, list[Path]], str],
     *,
     max_workers: int = 10,
     max_attempts: int = 3,
     page_densities: dict[int, int] | None = None,
     local_vl_extractor: Callable[[Path], str] | None = None,
-) -> str:
+) -> list[tuple[int, int, str]]:
     result_dir = work_dir / "toc_page_results"
     result_dir.mkdir(parents=True, exist_ok=True)
 
@@ -540,7 +539,7 @@ def recognize_two_stage(
             page_no = int(image_path.stem.rsplit("_", 1)[-1])
             cleaned = (local_vl_extractor(image_path) or "").strip()
             if not cleaned:
-                raise RuntimeError(f"本地 PaddleOCR-VL-1.8 对物理页 {page_no} 的目录识别结果为空")
+                continue
             result_path = result_dir / f"physical_{page_no:04d}-{page_no:04d}.md"
             result_path.write_text(cleaned + "\n", encoding="utf-8")
             ordered_results.append((page_no, page_no, cleaned))
@@ -575,7 +574,7 @@ def recognize_two_stage(
                 ) from last_error
             cleaned = extract_page_block(raw)
             if not cleaned:
-                raise RuntimeError(f"物理页 {first_page}-{last_page} 的目录识别结果为空")
+                return first_page, last_page, ""
             result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}.md"
             result_path.write_text(cleaned + "\n", encoding="utf-8")
             return first_page, last_page, cleaned
@@ -586,6 +585,17 @@ def recognize_two_stage(
                 ordered_results.append(future.result())
 
     ordered_results.sort(key=lambda item: item[0])
+    ordered_results = [item for item in ordered_results if item[2].strip()]
+    if not ordered_results:
+        raise RuntimeError("所有目录页的识别结果均为空")
+    return ordered_results
+
+
+def finalize_stage2_toc_review(
+    ordered_results: list[tuple[int, int, str]],
+    work_dir: Path,
+    call_content_llm: Callable[[str, str, list[Path]], str],
+) -> str:
     merged = "\n\n".join(
         f"--- 物理页 {first_page}-{last_page} ---\n{text}"
         for first_page, last_page, text in ordered_results
@@ -640,7 +650,6 @@ def recognize_two_stage(
             json.dumps(patches, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        # Guard against destructive review patches wiping > 25% of a substantial TOC
         if len(normalized_lines) >= 20 and len(patched_lines) < int(len(normalized_lines) * 0.75):
             (work_dir / "toc_review_summary.md").write_text(
                 f"# 目录审查结果\n\n- 状态：PATCH_ROLLED_BACK（补丁删减过大 {len(normalized_lines)}->{len(patched_lines)}，已回退保留一阶段预对齐结果）\n"
@@ -665,3 +674,26 @@ def recognize_two_stage(
         return wrap_final_toc(fixed_toc)
 
     raise RuntimeError("二阶段未按要求返回 TOC_STATUS=OK、PATCH 或 FIXED")
+
+
+def recognize_two_stage(
+    toc_images: list[Path],
+    work_dir: Path,
+    call_llm: Callable[[str, str, list[Path]], str],
+    call_content_llm: Callable[[str, str, list[Path]], str],
+    *,
+    max_workers: int = 10,
+    max_attempts: int = 3,
+    page_densities: dict[int, int] | None = None,
+    local_vl_extractor: Callable[[Path], str] | None = None,
+) -> str:
+    ordered_results = extract_stage1_toc_results(
+        toc_images=toc_images,
+        work_dir=work_dir,
+        call_llm=call_llm,
+        max_workers=max_workers,
+        max_attempts=max_attempts,
+        page_densities=page_densities,
+        local_vl_extractor=local_vl_extractor,
+    )
+    return finalize_stage2_toc_review(ordered_results, work_dir, call_content_llm)
