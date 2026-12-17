@@ -8,22 +8,22 @@ try:
 except ImportError:
     import fitz
 
-from pdf_toc_ultra.llm_client import image_to_data_url
-from pdf_toc_ultra.main import _save_watermarked_candidate_png
-from pdf_toc_ultra.page_map import (
+from pdf_toc_local.llm_client import image_to_data_url
+from pdf_toc_local.main import _save_watermarked_candidate_png
+from pdf_toc_local.page_map import (
     _clean_header_footer_text,
     _dominant_segment_offset,
     _interpolate_missing_pages,
     recognize_printed_page_no,
 )
-from pdf_toc_ultra.toc_apply import apply_toc, parse_toc_markdown
-from pdf_toc_ultra.toc_recognition import (
+from pdf_toc_local.toc_apply import apply_toc, parse_toc_markdown
+from pdf_toc_local.toc_recognition import (
     _build_density_balanced_groups,
     apply_toc_patches,
     extract_tag,
     pre_normalize_toc_groups,
 )
-from pdf_toc_ultra.toc_scan import (
+from pdf_toc_local.toc_scan import (
     _ocr_page_single_pass,
     keep_first_candidates_per_consecutive_run,
 )
@@ -40,7 +40,7 @@ class HeaderFooterNoiseTests(unittest.TestCase):
                     return [{"text": text, "score": 0.99, "box": None}]
                 return []
 
-            with patch("pdf_toc_ultra.page_map._ocr_crop_entries", side_effect=fake_crop):
+            with patch("pdf_toc_local.page_map._ocr_crop_entries", side_effect=fake_crop):
                 printed, _score, _cands = recognize_printed_page_no(
                     page,
                     ocr=None,

@@ -9,7 +9,7 @@ try:
 except ImportError:
     import fitz  # type: ignore[no-redef]
 
-from pdf_toc_ultra.page_map import load_page_map, resolve_printed_page
+from pdf_toc_local.page_map import load_page_map, resolve_printed_page
 
 
 CHINESE_DIGITS = {
