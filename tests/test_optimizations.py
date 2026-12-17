@@ -280,6 +280,46 @@ class Stage2PatchAndNormalizationTests(unittest.TestCase):
             url = image_to_data_url(png_path)
         self.assertTrue(url.startswith("data:image/jpeg;base64,") or url.startswith("data:image/png;base64,"))
 
+    def test_format_vl_blocks_drops_noise_and_strips_headings(self):
+        from pdf_toc_local.local_vl import format_vl_blocks_to_toc_text
+
+        blocks = [
+            {"block_order": 2, "block_label": "content", "block_content": "1.1 地理学是什么? 4"},
+            {"block_order": 0, "block_label": "header", "block_content": "目录"},
+            {"block_order": 1, "block_label": "paragraph_title", "block_content": "## 第 1 章\n## 绪论 3"},
+            {"block_order": 3, "block_label": "number", "block_content": "13"},
+            {"block_order": 4, "block_label": "image", "block_content": "<img src='x.jpg' />"},
+        ]
+        out = format_vl_blocks_to_toc_text(blocks)
+        self.assertEqual(out, "第 1 章\n绪论 3\n1.1 地理学是什么? 4")
+
+    def test_recognize_two_stage_uses_local_vl_without_cloud_stage1(self):
+        from pdf_toc_local.toc_recognition import recognize_two_stage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            p13 = work / "toc_0013.png"
+            p13.write_bytes(b"png")
+
+            def _fail_cloud(*_args, **_kwargs):
+                raise AssertionError("cloud call_llm should not be called when local_vl_extractor is set")
+
+            def _mock_local_vl(_path: Path) -> str:
+                return "第 1 章\n绪论 3\n1.1 地理学是什么? 4"
+
+            def _mock_review(_label: str, _prompt: str, _imgs: list[Path]) -> str:
+                return "<TOC_STATUS>OK</TOC_STATUS>\n<TOC_SUMMARY>测试概括</TOC_SUMMARY>"
+
+            res = recognize_two_stage(
+                [p13],
+                work,
+                call_llm=_fail_cloud,
+                call_content_llm=_mock_review,
+                local_vl_extractor=_mock_local_vl,
+            )
+            self.assertIn("第 1 章 绪论 | 3", res)
+            self.assertIn("1.1 地理学是什么? | 4", res)
+
 
 if __name__ == "__main__":
     unittest.main()

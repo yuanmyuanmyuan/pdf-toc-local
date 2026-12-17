@@ -30,9 +30,7 @@ from pdf_toc_local.attachments import (
     toc_item_stats,
 )
 from pdf_toc_local.llm_client import (
-    DEFAULT_ENGLISH_TOC_PROMPT,
     DEFAULT_MID_PAGE_ANCHOR_PROMPT,
-    DEFAULT_TOC_PROMPT,
     append_llm_trace,
     build_toc_start_prompt,
     chat_with_images,
@@ -46,7 +44,6 @@ from pdf_toc_local.page_map import build_page_map
 from pdf_toc_local.toc_apply import apply_toc, parse_toc_markdown
 from pdf_toc_local.toc_recognition import recognize_front_matter_toc, recognize_two_stage
 from pdf_toc_local.toc_scan import (
-    detect_doc_profile,
     keep_first_candidates_per_consecutive_run,
     scan_toc_candidate_pages,
 )
@@ -148,16 +145,6 @@ def load_content_api_config() -> dict[str, str]:
         for target, source in key_map.items()
         if isinstance((value := raw.get(source)), str) and value.strip()
     }
-
-
-def is_english_profile(profile: dict[str, str]) -> bool:
-    return profile.get("language") == "en" or profile.get("script") == "english"
-
-
-def select_toc_prompt(profile: dict[str, str]) -> tuple[str, str]:
-    if is_english_profile(profile):
-        return DEFAULT_ENGLISH_TOC_PROMPT, "english"
-    return DEFAULT_TOC_PROMPT, "default"
 
 
 def toc_threshold_for_pages(page_count: int) -> int:
@@ -949,11 +936,7 @@ class App(tk.Tk):
         finally:
             doc.close()
 
-        ocr_probe, probe_device = build_ocr("ch", TOC_OCR_VERSION, FAST_DEVICE_MODE)
-        profile = detect_doc_profile(working_pdf, ocr_probe, FAST_OCR_SCALE, logger=log)
-        self.after(0, self.append_log, f"[OCR] profile device={probe_device}, language={profile.get('language')}, script={profile.get('script')}")
-
-        scan_lang = "en" if is_english_profile(profile) else "ch"
+        scan_lang = "ch"
         ocr_toc, toc_device = build_ocr(scan_lang, TOC_OCR_VERSION, FAST_DEVICE_MODE)
         ocr_scan, scan_device = build_ocr(scan_lang, FAST_OCR_VERSION, FAST_DEVICE_MODE)
         self.after(0, self.append_log, f"[OCR] toc-device={toc_device}, scan-device={scan_device}, lang={scan_lang}")
@@ -1014,7 +997,7 @@ class App(tk.Tk):
             ocr=ocr_toc,
             scale=FAST_OCR_SCALE,
             search_end_idx=body_start_physical - 2,
-            profile=profile,
+            profile=None,
             logger=log,
             should_stop=self.stop_event.is_set,
         )
@@ -1144,11 +1127,9 @@ class App(tk.Tk):
                         f"[目录兜底] 检测到多页目录({len(actual_toc_pages)}页)单次仅提取 {len(fallback_lines)} 行，"
                         "自动切换为两阶段分组并发提取完整详目"
                     )
-                    toc_prompt, prompt_kind = select_toc_prompt(profile)
-                    self.after(0, self.append_log, f"[提示词] kind={prompt_kind}")
                     toc_reply = self._recognize_toc_images(
                         selected_toc_images,
-                        toc_prompt,
+                        "",
                         work_dir,
                         call_llm,
                         call_content_llm,
@@ -1174,11 +1155,9 @@ class App(tk.Tk):
         else:
             actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
             log(f"[目录] pages={toc_start_idx + 1}-{toc_end_idx + 1}, images={len(toc_images)}")
-            toc_prompt, prompt_kind = select_toc_prompt(profile)
-            self.after(0, self.append_log, f"[提示词] kind={prompt_kind}")
             toc_reply = self._recognize_toc_images(
                 toc_images,
-                toc_prompt,
+                "",
                 work_dir,
                 call_llm,
                 call_content_llm,
@@ -1246,24 +1225,43 @@ class App(tk.Tk):
         call_content_llm: Callable[[str, str, list[Path]], str],
         page_densities: dict[int, int] | None = None,
     ) -> str:
-        """按页密度均衡拆组并发识别目录，再按物理页顺序合并、整理。"""
+        """按页密度均衡拆组并发识别目录（或使用本地 PaddleOCR-VL-1.8），再按物理页顺序合并、整理。"""
         del toc_prompt
         raw_workers = getattr(self, "_max_workers", 10)
         workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 10
-        self.after(
-            0,
-            self.append_log,
-            f"[两阶段目录识别] 共 {len(toc_images)} 页，按密度拆为最多 {workers} 个连续页码组并发请求",
-        )
-        return recognize_two_stage(
-            toc_images=toc_images,
-            work_dir=work_dir,
-            call_llm=call_llm,
-            call_content_llm=call_content_llm,
-            max_workers=workers,
-            max_attempts=3,
-            page_densities=page_densities,
-        )
+        backend = str(getattr(self, "_stage1_backend", "local_vl") or "local_vl").strip().lower()
+        local_vl_extractor = None
+        if backend == "local_vl":
+            from pdf_toc_local.local_vl import extract_toc_page_local_vl
+
+            local_vl_extractor = extract_toc_page_local_vl
+            self.after(
+                0,
+                self.append_log,
+                f"[两阶段目录识别] 共 {len(toc_images)} 页，使用本地 PaddleOCR-VL-1.8 逐页提取 + 二阶段轻量审查",
+            )
+        else:
+            self.after(
+                0,
+                self.append_log,
+                f"[两阶段目录识别] 共 {len(toc_images)} 页，按密度拆为最多 {workers} 个连续页码组并发请求",
+            )
+        try:
+            return recognize_two_stage(
+                toc_images=toc_images,
+                work_dir=work_dir,
+                call_llm=call_llm,
+                call_content_llm=call_content_llm,
+                max_workers=workers,
+                max_attempts=3,
+                page_densities=page_densities,
+                local_vl_extractor=local_vl_extractor,
+            )
+        finally:
+            if local_vl_extractor is not None:
+                from pdf_toc_local.local_vl import clear_cuda_cache
+
+                clear_cuda_cache()
 
     def _write_reports(
         self,
@@ -1480,6 +1478,7 @@ class _HeadlessApp(App):
         self.content_model_var = _SimpleVar(str(cfg.get("content_model", "qwen3.7-flash")))
         self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
         self._max_workers = int(cfg.get("max_workers", 10) or 10)
+        self._stage1_backend = str(cfg.get("stage1_backend", "local_vl") or "local_vl")
         self.retain_intermediates_var = _SimpleVar(retain_intermediates)
         self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
 
@@ -1533,6 +1532,8 @@ def _run_cli(args: argparse.Namespace) -> int:
         print(f"[提示] 未找到任何 PDF 文件: {input_path}")
         return 0
 
+    if args.stage1_backend:
+        cfg["stage1_backend"] = args.stage1_backend
     retain = not args.no_keep_intermediates
     runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
     failed = 0
@@ -1576,6 +1577,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取当前目录或包目录的 llm.json）")
     parser.add_argument("--force", action="store_true", help="强制清除已有目录并重新识别")
     parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留 .work_* 中间件目录")
+    parser.add_argument(
+        "--stage1-backend",
+        choices=("local_vl", "cloud_vlm"),
+        default=None,
+        help="一阶段目录提取后端：local_vl（默认，本地 PaddleOCR-VL-1.8）或 cloud_vlm（云端视觉大模型）",
+    )
     args = parser.parse_args(argv)
 
     if args.input:

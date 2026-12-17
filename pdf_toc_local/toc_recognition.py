@@ -21,7 +21,7 @@ GROUP_TOC_PROMPT = f"""按图片顺序提取这些连续目录页，每行格式
 必须保持原始条目顺序，统一使用每级 2 个空格的层级缩进；去掉页眉、页脚和噪声。
 如遇双栏排版目录页，务必从上到下先完整读完左栏全部条目，再读右栏，严禁左右栏交替混行。
 必须识别并保留页面中的“第一章／第1章／第一篇／第1单元／Chapter 1／Part I”等正式章节或分篇条目（若分篇/单元本身无页码，可只输出标题）；若“第X章”与章标题上下分两行排版、共用同一页码，请合并为一行“第X章 标题 | 页码”。
-不要添加图片序号、物理页码、分组标题、说明或 Markdown；不得补充、解释或改写；看不清处用 ?。
+不要添加图片序号、物理页码、分组标题、说明或 Markdown；严格保留原书目录的原始语种与文字（中文、英文、日文、法文、德文等），严禁翻译或改写标题；看不清处用 ?。
 同一组内跨行或跨图片断开的条目应合并为一行，重复条目只保留一次。
 仅输出目录条目，并包裹在：
 {PAGE_BLOCK_START}
@@ -212,7 +212,7 @@ def build_review_prompt(
 
 要求：
 - 目录开头必须是可信的首个正式目录条目（如“前言/序/绪论/第一篇/第一章/第1章/Chapter 1”等），若其前面有书名、作者、版权、孤立数字等噪声必须删除；不得删除真实存在的前言/序言/绪论。
-- 不得凭常识编造原文不存在的条目或页码，不得翻译和改写标题。
+- 不得凭常识编造原文不存在的条目或页码，严格保留原书语种与文字（中/英/日/法/德等），不得翻译或改写标题。
 - 严禁输出“……”或“....”引导点线，条目统一保持“标题 | 页码”格式（每级 2 个空格缩进）。
 
 请按改动大小三选一输出（除标签外不要输出解释，务必写全所有闭合标签）：
@@ -525,6 +525,7 @@ def recognize_two_stage(
     max_workers: int = 10,
     max_attempts: int = 3,
     page_densities: dict[int, int] | None = None,
+    local_vl_extractor: Callable[[Path], str] | None = None,
 ) -> str:
     result_dir = work_dir / "toc_page_results"
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -532,46 +533,57 @@ def recognize_two_stage(
     ordered_images = sorted(toc_images, key=lambda path: int(path.stem.rsplit("_", 1)[-1]))
     if not ordered_images:
         raise RuntimeError("没有可识别的目录图片")
-    image_groups = _build_density_balanced_groups(
-        ordered_images,
-        max_workers=max_workers,
-        page_densities=page_densities,
-    )
-    group_count = len(image_groups)
-
-    def recognize_group(image_group: list[Path]) -> tuple[int, int, str]:
-        first_page = int(image_group[0].stem.rsplit("_", 1)[-1])
-        last_page = int(image_group[-1].stem.rsplit("_", 1)[-1])
-        last_error: Exception | None = None
-        raw = ""
-        for attempt in range(1, max(1, max_attempts) + 1):
-            try:
-                raw = call_llm(
-                    f"目录连续页识别-物理页{first_page}-{last_page}-尝试{attempt}",
-                    GROUP_TOC_PROMPT,
-                    image_group,
-                )
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt < max(1, max_attempts):
-                    time.sleep(min(2 ** (attempt - 1), 4))
-        else:
-            raise RuntimeError(
-                f"物理页 {first_page}-{last_page} 连续识别失败 {max_attempts} 次"
-            ) from last_error
-        cleaned = extract_page_block(raw)
-        if not cleaned:
-            raise RuntimeError(f"物理页 {first_page}-{last_page} 的目录识别结果为空")
-        result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}.md"
-        result_path.write_text(cleaned + "\n", encoding="utf-8")
-        return first_page, last_page, cleaned
 
     ordered_results: list[tuple[int, int, str]] = []
-    with ThreadPoolExecutor(max_workers=group_count, thread_name_prefix="toc-group") as pool:
-        futures = {pool.submit(recognize_group, image_group): image_group for image_group in image_groups}
-        for future in as_completed(futures):
-            ordered_results.append(future.result())
+    if local_vl_extractor is not None:
+        for image_path in ordered_images:
+            page_no = int(image_path.stem.rsplit("_", 1)[-1])
+            cleaned = (local_vl_extractor(image_path) or "").strip()
+            if not cleaned:
+                raise RuntimeError(f"本地 PaddleOCR-VL-1.8 对物理页 {page_no} 的目录识别结果为空")
+            result_path = result_dir / f"physical_{page_no:04d}-{page_no:04d}.md"
+            result_path.write_text(cleaned + "\n", encoding="utf-8")
+            ordered_results.append((page_no, page_no, cleaned))
+    else:
+        image_groups = _build_density_balanced_groups(
+            ordered_images,
+            max_workers=max_workers,
+            page_densities=page_densities,
+        )
+        group_count = len(image_groups)
+
+        def recognize_group(image_group: list[Path]) -> tuple[int, int, str]:
+            first_page = int(image_group[0].stem.rsplit("_", 1)[-1])
+            last_page = int(image_group[-1].stem.rsplit("_", 1)[-1])
+            last_error: Exception | None = None
+            raw = ""
+            for attempt in range(1, max(1, max_attempts) + 1):
+                try:
+                    raw = call_llm(
+                        f"目录连续页识别-物理页{first_page}-{last_page}-尝试{attempt}",
+                        GROUP_TOC_PROMPT,
+                        image_group,
+                    )
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < max(1, max_attempts):
+                        time.sleep(min(2 ** (attempt - 1), 4))
+            else:
+                raise RuntimeError(
+                    f"物理页 {first_page}-{last_page} 连续识别失败 {max_attempts} 次"
+                ) from last_error
+            cleaned = extract_page_block(raw)
+            if not cleaned:
+                raise RuntimeError(f"物理页 {first_page}-{last_page} 的目录识别结果为空")
+            result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}.md"
+            result_path.write_text(cleaned + "\n", encoding="utf-8")
+            return first_page, last_page, cleaned
+
+        with ThreadPoolExecutor(max_workers=group_count, thread_name_prefix="toc-group") as pool:
+            futures = {pool.submit(recognize_group, image_group): image_group for image_group in image_groups}
+            for future in as_completed(futures):
+                ordered_results.append(future.result())
 
     ordered_results.sort(key=lambda item: item[0])
     merged = "\n\n".join(

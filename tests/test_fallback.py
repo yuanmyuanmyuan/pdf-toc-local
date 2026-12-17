@@ -88,7 +88,6 @@ class MainRoutingTests(unittest.TestCase):
         )
         with ExitStack() as stack:
             stack.enter_context(patch.object(main, 'build_ocr', return_value=(None, 'mock')))
-            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'zh', 'script': 'simplified'}))
             stack.enter_context(patch.object(main, 'build_page_map', return_value=(root / 'page_map.json', 4, 3)))
             stack.enter_context(patch.object(main, 'scan_toc_candidate_pages', return_value=candidates))
             client = stack.enter_context(patch.object(main, 'chat_with_images', side_effect=replies))
@@ -151,7 +150,6 @@ class MainRoutingTests(unittest.TestCase):
         ]
         with ExitStack() as stack:
             stack.enter_context(patch.object(main, 'build_ocr', return_value=(None, 'mock')))
-            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'zh', 'script': 'simplified'}))
             stack.enter_context(patch.object(main, 'build_page_map', return_value=(root / 'page_map.json', 8, 7)))
             stack.enter_context(patch.object(main, 'scan_toc_candidate_pages', return_value=[]))
             stack.enter_context(patch.object(main, 'chat_with_images', side_effect=replies))
