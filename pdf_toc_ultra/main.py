@@ -23,13 +23,13 @@ except ImportError:
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from reorganize_toc_two_stage.attachments import (
+from pdf_toc_ultra.attachments import (
     clear_pdf_toc_in_place,
     clean_target_attachments_in_place,
     pdf_page_count,
     toc_item_stats,
 )
-from reorganize_toc_two_stage.llm_client import (
+from pdf_toc_ultra.llm_client import (
     DEFAULT_ENGLISH_TOC_PROMPT,
     DEFAULT_MID_PAGE_ANCHOR_PROMPT,
     DEFAULT_TOC_PROMPT,
@@ -41,11 +41,11 @@ from reorganize_toc_two_stage.llm_client import (
     extract_toc_block,
     infer_mid_printed_page,
 )
-from reorganize_toc_two_stage.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR_VERSION, TOC_OCR_VERSION, build_ocr
-from reorganize_toc_two_stage.page_map import build_page_map
-from reorganize_toc_two_stage.toc_apply import apply_toc, parse_toc_markdown
-from reorganize_toc_two_stage.toc_recognition import recognize_front_matter_toc, recognize_two_stage
-from reorganize_toc_two_stage.toc_scan import (
+from pdf_toc_ultra.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR_VERSION, TOC_OCR_VERSION, build_ocr
+from pdf_toc_ultra.page_map import build_page_map
+from pdf_toc_ultra.toc_apply import apply_toc, parse_toc_markdown
+from pdf_toc_ultra.toc_recognition import recognize_front_matter_toc, recognize_two_stage
+from pdf_toc_ultra.toc_scan import (
     detect_doc_profile,
     keep_first_candidates_per_consecutive_run,
     scan_toc_candidate_pages,
@@ -1568,7 +1568,7 @@ def _run_cli(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> None:
     ensure_utf8_runtime()
     parser = argparse.ArgumentParser(
-        prog="python -m reorganize_toc_two_stage",
+        prog="python -m pdf_toc_ultra",
         description="PDF 目录两阶段识别工具（不传参数时启动图形界面，传入 --input/--output 时以无界面命令行模式运行）",
     )
     parser.add_argument("--input", "-i", help="单本 PDF 路径或待处理 PDF 根目录（CLI 模式）")

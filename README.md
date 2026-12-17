@@ -1,4 +1,4 @@
-# PDF-TOC-Two-Stage：基于 OCR + 两阶段大模型的 PDF 智能目录生成工具
+# PDF-TOC-Ultra：基于 OCR + 两阶段大模型的 PDF 智能目录生成工具
 
 一个面向**无目录 / 目录混乱 / 扫描版电子书与技术文档**的批量 PDF 书签（Outline）自动识别与写入工具。
 
@@ -97,15 +97,15 @@ flowchart TB
 ## 目录结构
 
 ```text
-pdf-toc-two-stage/
+pdf-toc-ultra/
 ├── AGENTS.md                      # AI 编程助手环境适配与部署指引
 ├── README.md
 ├── LICENSE
 ├── requirements.txt
 ├── llm.example.json               # 两阶段大模型 API 配置模板
-├── reorganize_toc_two_stage/
+├── pdf_toc_ultra/
 │   ├── __init__.py
-│   ├── __main__.py                # python -m reorganize_toc_two_stage 入口
+│   ├── __main__.py                # python -m pdf_toc_ultra 入口
 │   ├── main.py                    # Tkinter GUI、CLI 无头批处理与清单回迁
 │   ├── ocr_runtime.py             # PaddleOCR (PP-OCRv4) GPU/CPU 自动初始化与实例缓存
 │   ├── page_map.py                # 页眉页脚二分 OCR 观测、缺页分段映射与邻近插值
@@ -129,8 +129,8 @@ pdf-toc-two-stage/
 建议使用 Python 3.10+ 虚拟环境：
 
 ```bash
-git clone https://github.com/yuanmyuanmyuan/pdf-toc-two-stage.git
-cd pdf-toc-two-stage
+git clone https://github.com/yuanmyuanmyuan/pdf-toc-ultra.git
+cd pdf-toc-ultra
 
 python -m venv .venv
 # Windows PowerShell:
@@ -191,7 +191,7 @@ cp llm.example.json llm.json
 #### 方式一：桌面图形界面（GUI 模式）
 
 ```bash
-python -m reorganize_toc_two_stage
+python -m pdf_toc_ultra
 ```
 
 在弹出的界面中：
@@ -204,10 +204,10 @@ python -m reorganize_toc_two_stage
 
 ```bash
 # 处理单本 PDF 或整个文件夹
-python -m reorganize_toc_two_stage --input ./books --output ./out --config ./llm.json
+python -m pdf_toc_ultra --input ./books --output ./out --config ./llm.json
 
 # 强制清除已有目录并重新识别，且不保留中间目录
-python -m reorganize_toc_two_stage -i ./books -o ./out --force --no-keep-intermediates
+python -m pdf_toc_ultra -i ./books -o ./out --force --no-keep-intermediates
 ```
 
 ---

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from reorganize_toc_two_stage.toc_recognition import (
+from pdf_toc_ultra.toc_recognition import (
     extract_final_toc,
     recognize_front_matter_toc,
 )
@@ -63,7 +63,7 @@ class MainRoutingTests(unittest.TestCase):
     def exercise_main(self, candidates, selection=None):
         # Exercise the actual main workflow with a tiny PDF and mocked OCR/API;
         # no GUI window, GPU model or paid service is started.
-        import reorganize_toc_two_stage.main as main
+        import pdf_toc_ultra.main as main
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -124,7 +124,7 @@ class MainRoutingTests(unittest.TestCase):
             self.exercise_main([{'physical_page': 2}], RuntimeError('network unavailable'))
 
     def test_multipage_sparse_fallback_reextracts_via_two_stage(self):
-        import reorganize_toc_two_stage.main as main
+        import pdf_toc_ultra.main as main
 
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

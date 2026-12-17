@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from reorganize_toc_two_stage.main import _safe_dir_name, output_pdf_path
+from pdf_toc_ultra.main import _safe_dir_name, output_pdf_path
 
 
 class PathSafetyTests(unittest.TestCase):

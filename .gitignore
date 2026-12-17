@@ -35,3 +35,8 @@ out/
 .idea/
 .DS_Store
 Thumbs.db
+
+venv_gpu_ocr/
+.idea/
+.vscode/
+

@@ -1,6 +1,6 @@
 # AGENTS.md — AI 编程助手环境配置与开发指引
 
-当用户要求你克隆、部署或运行本仓库（`pdf-toc-two-stage`）时，请按以下规则自动适配本机硬件环境。**本项目必须使用 GPU 版 `paddlepaddle-gpu`，严禁在有 NVIDIA 显卡的机器上安装 CPU 版 `paddlepaddle`（CPU 版速度极慢，基本无法实际使用）**：
+当用户要求你克隆、部署或运行本仓库（`pdf-toc-ultra`）时，请按以下规则自动适配本机硬件环境。**本项目必须使用 GPU 版 `paddlepaddle-gpu`，严禁在有 NVIDIA 显卡的机器上安装 CPU 版 `paddlepaddle`（CPU 版速度极慢，基本无法实际使用）**：
 
 ## 1. 自动检测显卡与选择 PaddlePaddle 版本
 
@@ -33,4 +33,4 @@ python -m unittest discover -s tests -v
 
 * 从 `llm.example.json` 复制生成 `llm.json` 并提示用户填入 API Key。
 * **严禁将 `llm.json`、真实 API Key、测试 PDF 或 `.work_*` 目录提交到 Git。**
-* 无桌面环境或 SSH 远程测试时，使用内置 CLI 模式：`python -m reorganize_toc_two_stage -i <pdf_or_dir> -o <out_dir> -c llm.json`。
+* 无桌面环境或 SSH 远程测试时，使用内置 CLI 模式：`python -m pdf_toc_ultra -i <pdf_or_dir> -o <out_dir> -c llm.json`。
