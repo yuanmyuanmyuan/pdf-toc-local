@@ -41,11 +41,21 @@ from pdf_toc_local.llm_client import (
     infer_mid_printed_page,
 )
 from pdf_toc_local.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR_VERSION, TOC_OCR_VERSION, build_ocr
-from pdf_toc_local.page_map import build_page_map
+from pdf_toc_local.page_map import build_page_map, detect_multivolume_skeleton, detect_reading_order
+from pdf_toc_local.pdf_normalizer import (
+    BookLayoutProfile,
+    TARGET_TOC_LONG_SIDE,
+    check_pdf_safety,
+    detect_2up_spread_pdf,
+    detect_vertical_text_pdf,
+    normalized_scale,
+)
 from pdf_toc_local.toc_apply import apply_toc, parse_toc_markdown
+from pdf_toc_local.toc_range import narrow_toc_range
 from pdf_toc_local.toc_recognition import (
     extract_stage1_toc_results,
     finalize_stage2_toc_review,
+    fold_brief_toc_if_present,
     recognize_front_matter_toc,
     recognize_two_stage,
 )
@@ -212,8 +222,11 @@ def _safe_dir_name(stem: str) -> str:
 
 
 def output_pdf_path(out_root: Path, relative_pdf: str) -> Path:
-    relative_path = Path(relative_pdf)
-    return out_root / _safe_dir_name(relative_path.stem) / relative_path.name
+    return out_root / Path(relative_pdf).name
+
+
+def book_work_dir(out_root: Path, relative_pdf: str) -> Path:
+    return out_root / "附件" / _safe_dir_name(Path(relative_pdf).stem)
 
 
 def _save_watermarked_candidate_png(
@@ -657,7 +670,7 @@ class App(tk.Tk):
 
                         out_pdf = output_pdf_path(out_root, rel_path)
                         out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                        work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+                        work_dir = book_work_dir(out_root, rel_path)
                         work_dir.mkdir(parents=True, exist_ok=True)
 
                         result = self._process_pdf(pdf, out_pdf, work_dir, page_count, threshold)
@@ -688,6 +701,16 @@ class App(tk.Tk):
                                 out_pdf.unlink()
                             except Exception:
                                 pass
+                        if out_pdf is not None and pdf.exists() and pdf.resolve() != out_pdf.resolve():
+                            try:
+                                shutil.copy2(pdf, out_pdf)
+                            except Exception:
+                                pass
+                        if work_dir is not None and work_dir.exists():
+                            try:
+                                (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                            except Exception:
+                                pass
                         retained_work_dir = str(work_dir) if work_dir is not None and work_dir.exists() else None
                         if retained_work_dir and not self.retain_intermediates_var.get():
                             shutil.rmtree(work_dir, ignore_errors=True)
@@ -715,7 +738,7 @@ class App(tk.Tk):
                 elapsed_text = format_elapsed(elapsed_seconds)
                 report_jobs = [job for job in jobs if job.status != "skipped"]
                 for job in report_jobs:
-                    pdf_output_dir = output_pdf_path(out_root, job.relative).parent
+                    pdf_output_dir = book_work_dir(out_root, job.relative)
                     pdf_output_dir.mkdir(parents=True, exist_ok=True)
                     self._write_reports(
                         pdf_output_dir / "process_report.txt",
@@ -829,6 +852,129 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _process_multivolume_pdf(
+        self,
+        working_pdf: Path,
+        out_pdf: Path,
+        work_dir: Path,
+        total_pages: int,
+        threshold: int,
+        volumes: list[dict[str, int]],
+        call_llm: Callable[[str, str, list[Path]], str],
+        call_content_llm: Callable[[str, str, list[Path]], str],
+        log: Callable[[str], None],
+    ) -> str:
+        t_mv0 = time.perf_counter()
+        vol_tocs: list[tuple[dict[str, int], list[tuple[int, str, int]]]] = []
+        d = fitz.open(working_pdf)
+        try:
+            for vol in volumes:
+                vid = int(vol["volume_id"])
+                g_start = max(1, int(vol["gap_start"]))
+                g_end = min(total_pages, int(vol["gap_end"]))
+                if g_end < g_start:
+                    vol_tocs.append((vol, []))
+                    continue
+                if (g_end - g_start + 1) > 30:
+                    g_start = max(1, g_end - 29)
+                    log(f"[多册目录] 第{vid}册断层过长，自动收窄至正文前 30 页: {g_start}-{g_end}")
+                vol_dir = work_dir / f"vol_{vid:02d}"
+                vol_dir.mkdir(parents=True, exist_ok=True)
+                vol_images: list[Path] = []
+                for pno in range(g_start, g_end + 1):
+                    p = vol_dir / f"toc_{pno:04d}.png"
+                    pg = d.load_page(pno - 1)
+                    eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                    pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False).save(p)
+                    vol_images.append(p)
+                log(f"[多册目录] 第{vid}册断层直通 S1: pages={g_start}-{g_end} ({len(vol_images)}页)")
+                try:
+                    t_v0 = time.perf_counter()
+                    toc_reply = self._recognize_toc_images(vol_images, "", vol_dir, call_llm, call_content_llm)
+                    toc_text = extract_toc_block(toc_reply)
+                    if not toc_text.strip():
+                        vol_tocs.append((vol, []))
+                        continue
+                    toc_md = vol_dir / "toc_clean.md"
+                    toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
+                    items = fold_brief_toc_if_present(parse_toc_markdown(toc_md))
+                    log(f"[多册目录] 第{vid}册识别完成: {len(items)} 条 ({time.perf_counter() - t_v0:.1f}s)")
+                    vol_tocs.append((vol, items))
+                except Exception as exc:
+                    log(f"[多册目录] 第{vid}册断层未检出独立目录 ({exc})，将尝试复用前册总目录")
+                    vol_tocs.append((vol, []))
+        finally:
+            d.close()
+
+        non_empty = [items for _v, items in vol_tocs if items]
+        if not non_empty:
+            raise RuntimeError("多册合订本各断层均未识别出有效目录")
+
+        toc_rows: list[list[object]] = []
+        if len(non_empty) == 1 and vol_tocs[0][1] and len(volumes) >= 2:
+            cur_idx = 0
+            prev_prt = 0
+            for lvl, title, prt in vol_tocs[0][1]:
+                if prev_prt >= 30 and prt <= 15 and cur_idx + 1 < len(volumes):
+                    cur_idx += 1
+                    log(f"[多册映射] 检测到总目录页码重置 ({prev_prt} -> {prt})，切换至第{volumes[cur_idx]['volume_id']}册 offset={volumes[cur_idx]['offset']}")
+                vol = volumes[cur_idx]
+                phys = max(int(vol["gap_start"]), min(int(vol["body_end"]), int(prt) + int(vol["offset"])))
+                toc_rows.append([max(1, int(lvl)), title, phys])
+                prev_prt = int(prt)
+        else:
+            for vol, items in vol_tocs:
+                if not items:
+                    continue
+                vid = int(vol["volume_id"])
+                toc_rows.append([1, f"第{vid}册", int(vol["body_start"])])
+                for lvl, title, prt in items:
+                    phys = max(int(vol["gap_start"]), min(int(vol["body_end"]), int(prt) + int(vol["offset"])))
+                    toc_rows.append([max(2, int(lvl) + 1), title, phys])
+
+        prev_lvl = 0
+        for row in toc_rows:
+            lvl = max(1, min(int(row[0]), prev_lvl + 1))
+            row[0] = lvl
+            prev_lvl = lvl
+
+        page_map_path = work_dir / "page_map.json"
+        page_map_path.write_text(
+            json.dumps(
+                {"mode": "multivolume", "total_pages": total_pages, "volumes": volumes},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        tmp_out = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
+        if tmp_out.exists():
+            tmp_out.unlink()
+        doc = fitz.open(working_pdf)
+        try:
+            doc.set_toc(toc_rows)
+            doc.save(tmp_out, garbage=0, deflate=False)
+        finally:
+            doc.close()
+        tmp_out.replace(out_pdf)
+
+        _write_text(
+            work_dir / "process_meta.txt",
+            [
+                f"source={working_pdf}",
+                f"output={out_pdf}",
+                f"page_count={total_pages}",
+                f"toc_threshold={threshold}",
+                "toc_method=multivolume_short_gap",
+                f"volumes={len(volumes)}",
+                f"page_map={page_map_path.name}",
+                f"toc_items={len(toc_rows)}",
+                f"multivolume_elapsed={time.perf_counter() - t_mv0:.1f}s",
+            ],
+        )
+        return f"toc_items={len(toc_rows)}, volumes={len(volumes)}, page_map={page_map_path.name}"
+
     def _process_pdf(
         self,
         working_pdf: Path,
@@ -840,6 +986,18 @@ class App(tk.Tk):
     ) -> str | Future[str]:
         def log(msg: str) -> None:
             self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
+
+        ok_safe, safe_reason, _ = check_pdf_safety(working_pdf)
+        if not ok_safe:
+            raise RuntimeError(f"安全保险拦截: {safe_reason}")
+        if detect_vertical_text_pdf(working_pdf):
+            raise RuntimeError("入口预检拦截: 暂不支持竖排排版书籍")
+        if detect_2up_spread_pdf(working_pdf):
+            raise RuntimeError("入口预检拦截: 暂不支持双排宽页扫描书籍")
+        ocr_pre, _ = build_ocr("ch", FAST_OCR_VERSION, FAST_DEVICE_MODE)
+        rtl_spread, reverse_order = detect_reading_order(working_pdf, ocr_pre, logger=log)
+        if rtl_spread or reverse_order:
+            raise RuntimeError(f"入口预检拦截: 暂不支持右开或倒序排版书籍 (右开={rtl_spread}, 倒序={reverse_order})")
 
         def ensure_not_stopped() -> None:
             if self.stop_event.is_set():
@@ -959,20 +1117,59 @@ class App(tk.Tk):
             raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
 
         ensure_not_stopped()
-        mid_physical = max(4, min(total_pages - 3, total_pages // 2))
-        anchor_images: list[Path] = []
-        d = fitz.open(working_pdf)
-        try:
-            for physical_page in (mid_physical - 3, mid_physical, mid_physical + 3):
-                p = work_dir / f"mid_anchor_{physical_page:04d}.png"
-                d.load_page(physical_page - 1).get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False).save(p)
-                anchor_images.append(p)
-        finally:
-            d.close()
+        mv_info = detect_multivolume_skeleton(
+            pdf_path=working_pdf,
+            total_pages=total_pages,
+            ocr=ocr_scan,
+            scale=FAST_OCR_SCALE,
+            logger=log,
+        )
+        layout_profile = BookLayoutProfile(
+            reverse_order=False,
+            is_vertical_text=False,
+            learned_slots=tuple(mv_info.get("learned_slots") or ("TOP", "BOTTOM")),
+            single_offset=mv_info.get("single_offset") if isinstance(mv_info.get("single_offset"), int) else None,
+        )
+        log(f"[版式画像] 横排正常顺序, 槽位={layout_profile.learned_slots}")
+        if mv_info.get("is_multivolume"):
+            return self._process_multivolume_pdf(
+                working_pdf=working_pdf,
+                out_pdf=out_pdf,
+                work_dir=work_dir,
+                total_pages=total_pages,
+                threshold=threshold,
+                volumes=mv_info["volumes"],
+                call_llm=call_llm,
+                call_content_llm=call_content_llm,
+                log=log,
+            )
 
-        anchor_reply = call_llm("中间页页码锚点识别", DEFAULT_MID_PAGE_ANCHOR_PROMPT, anchor_images)
-        anchor_page_map = extract_mid_page_anchor_map(anchor_reply)
-        mid_printed = infer_mid_printed_page(anchor_page_map)
+        mid_physical = max(4, min(total_pages - 3, total_pages // 2))
+        mid_printed: int | None = None
+        if layout_profile.single_offset is not None:
+            cand_mid_printed = mid_physical - layout_profile.single_offset
+            if 1 <= cand_mid_printed <= total_pages + 500:
+                mid_printed = cand_mid_printed
+                log(f"[页码映射] 复用单册骨架共振锚点: 物理页 {mid_physical} -> 印刷页 {mid_printed} (offset={layout_profile.single_offset})")
+
+        if mid_printed is None:
+            anchor_images: list[Path] = []
+            d = fitz.open(working_pdf)
+            try:
+                for physical_page in (mid_physical - 3, mid_physical, mid_physical + 3):
+                    p = work_dir / f"mid_anchor_{physical_page:04d}.png"
+                    pg = d.load_page(physical_page - 1)
+                    eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                    pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False).save(p)
+                    anchor_images.append(p)
+            finally:
+                d.close()
+
+            anchor_reply = call_llm("中间页页码锚点识别", DEFAULT_MID_PAGE_ANCHOR_PROMPT, anchor_images)
+            anchor_page_map = extract_mid_page_anchor_map(anchor_reply)
+            mid_printed = infer_mid_printed_page(anchor_page_map)
+            self.after(0, self.append_log, f"[页码映射] 中间锚点: 物理页 {mid_physical} -> 印刷页 {mid_printed}, 三页结果={anchor_page_map}")
+
         inferred_body_start = mid_physical - mid_printed + 1
         is_continued_volume = (mid_printed - mid_physical) > 150
         if is_continued_volume:
@@ -985,7 +1182,6 @@ class App(tk.Tk):
                 "大模型中间页锚点推断出的正文首页不合理："
                 f"物理页{mid_physical}->印刷页{mid_printed}, 正文首页={inferred_body_start}"
             )
-        self.after(0, self.append_log, f"[页码映射] 中间锚点: 物理页 {mid_physical} -> 印刷页 {mid_printed}, 三页结果={anchor_page_map}")
         self.after(0, self.append_log, f"[正文] 锚点推断正文首页={inferred_body_start}")
 
         page_map_path, body_start_physical, page_offset = build_page_map(
@@ -999,6 +1195,7 @@ class App(tk.Tk):
             should_stop=self.stop_event.is_set,
             anchor_physical_page=mid_physical,
             anchor_printed_page=mid_printed,
+            learned_slots=layout_profile.learned_slots,
         )
         self.after(
             0,
@@ -1113,7 +1310,9 @@ class App(tk.Tk):
             for pno in range(toc_start_idx, toc_end_idx + 1):
                 ensure_not_stopped()
                 p = work_dir / f"toc_{pno + 1:04d}.png"
-                d.load_page(pno).get_pixmap(matrix=fitz.Matrix(FAST_OCR_SCALE, FAST_OCR_SCALE), alpha=False).save(p)
+                pg = d.load_page(pno)
+                eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False).save(p)
                 toc_images.append(p)
         finally:
             d.close()
@@ -1161,7 +1360,7 @@ class App(tk.Tk):
                 raise RuntimeError("目录块为空")
             toc_md = work_dir / "toc_clean.md"
             toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
-            toc_items = parse_toc_markdown(toc_md)
+            toc_items = fold_brief_toc_if_present(parse_toc_markdown(toc_md))
             if not toc_items:
                 raise RuntimeError("无法解析目录Markdown")
 
@@ -1179,7 +1378,7 @@ class App(tk.Tk):
                 tmp_out.replace(out_pdf)
                 review_summary = work_dir / "toc_review_summary.md"
                 if review_summary.exists():
-                    shutil.copy2(review_summary, out_pdf.with_suffix(out_pdf.suffix + ".toc_summary.md"))
+                    shutil.copy2(review_summary, work_dir / "toc_summary.md")
             except Exception:
                 if tmp_out.exists():
                     try:
@@ -1428,8 +1627,11 @@ class App(tk.Tk):
             manifest_dir = Path(str(manifest_dir_value))
             recorded_output = Path(str(job["output"])) if job.get("output") else None
             canonical_output = manifest_dir / src.name
+            root_output = out_root / src.name
             if recorded_output is not None and recorded_output.exists():
                 out = recorded_output
+            elif root_output.exists():
+                out = root_output
             elif canonical_output.exists():
                 out = canonical_output
             else:
@@ -1511,6 +1713,7 @@ class _HeadlessApp(App):
         self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
         self._max_workers = int(cfg.get("max_workers", 10) or 10)
         self._stage1_backend = str(cfg.get("stage1_backend", "local_vl") or "local_vl")
+        self._toc_range_mode = str(cfg.get("toc_range_mode", "narrow") or "narrow")
         self.retain_intermediates_var = _SimpleVar(retain_intermediates)
         self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
 
@@ -1566,6 +1769,8 @@ def _run_cli(args: argparse.Namespace) -> int:
 
     if args.stage1_backend:
         cfg["stage1_backend"] = args.stage1_backend
+    if args.toc_range_mode:
+        cfg["toc_range_mode"] = args.toc_range_mode
     retain = not args.no_keep_intermediates
     runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
     failed = 0
@@ -1586,7 +1791,7 @@ def _run_cli(args: argparse.Namespace) -> int:
 
                 out_pdf = output_pdf_path(out_root, rel_path)
                 out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+                work_dir = book_work_dir(out_root, rel_path)
                 work_dir.mkdir(parents=True, exist_ok=True)
 
                 t0 = time.perf_counter()
@@ -1599,6 +1804,21 @@ def _run_cli(args: argparse.Namespace) -> int:
                         shutil.rmtree(work_dir, ignore_errors=True)
                     print(f"[成功] {pdf.name} -> {out_pdf} ({res_or_fut}, {elapsed:.1f}s)", flush=True)
             except Exception as exc:
+                if out_pdf.exists():
+                    try:
+                        out_pdf.unlink()
+                    except Exception:
+                        pass
+                if pdf.exists() and pdf.resolve() != out_pdf.resolve():
+                    try:
+                        shutil.copy2(pdf, out_pdf)
+                    except Exception:
+                        pass
+                if work_dir.exists():
+                    try:
+                        (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                    except Exception:
+                        pass
                 failed += 1
                 print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
@@ -1610,6 +1830,21 @@ def _run_cli(args: argparse.Namespace) -> int:
                     shutil.rmtree(work_dir, ignore_errors=True)
                 print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
             except Exception as exc:
+                if out_pdf.exists():
+                    try:
+                        out_pdf.unlink()
+                    except Exception:
+                        pass
+                if pdf.exists() and pdf.resolve() != out_pdf.resolve():
+                    try:
+                        shutil.copy2(pdf, out_pdf)
+                    except Exception:
+                        pass
+                if work_dir.exists():
+                    try:
+                        (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                    except Exception:
+                        pass
                 failed += 1
                 print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     finally:
@@ -1635,6 +1870,12 @@ def main(argv: list[str] | None = None) -> None:
         choices=("local_vl", "cloud_vlm"),
         default=None,
         help="一阶段目录提取后端：local_vl（默认，本地 PaddleOCR-VL-1.8）或 cloud_vlm（云端视觉大模型）",
+    )
+    parser.add_argument(
+        "--toc-range-mode",
+        choices=("auto", "direct", "narrow"),
+        default="narrow",
+        help="目录范围策略：narrow（默认，先缩窄再S1）、auto（<=24页直通，否则缩窄）、direct（整段直通S1）",
     )
     args = parser.parse_args(argv)
 

@@ -10,6 +10,8 @@ except ImportError:
     import fitz  # type: ignore[no-redef]
 import numpy as np
 
+from pdf_toc_local.pdf_normalizer import TARGET_TOC_LONG_SIDE, normalized_scale
+
 MU_VARIANTS = ["目", "录", "錄", "彔"]
 TAIL_VARIANTS = ["录", "錄", "彔"]
 PREFIX_PATTERNS = [r"总", r"第", r"章节", r"章節", r"全书", r"全書", r"详细", r"詳細"]
@@ -120,7 +122,7 @@ def _ocr_page_single_pass(page: fitz.Page, ocr, scale: float) -> tuple[str, int,
         all_nos = right_nos | bottom_nos
         return embedded_text, len(all_nos), {"right": len(right_nos), "bottom": len(bottom_nos)}
 
-    ocr_scale = max(1.5, scale * 1.1)
+    ocr_scale = normalized_scale(page, TARGET_TOC_LONG_SIDE)
     pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
     width = max(1.0, float(pix.width))
     height = max(1.0, float(pix.height))

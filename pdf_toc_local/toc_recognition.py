@@ -22,6 +22,7 @@ GROUP_TOC_PROMPT = f"""按图片顺序提取这些连续目录页，每行格式
 如遇双栏排版目录页，务必从上到下先完整读完左栏全部条目，再读右栏，严禁左右栏交替混行。
 必须识别并保留页面中的“第一章／第1章／第一篇／第1单元／Chapter 1／Part I”等正式章节或分篇条目（若分篇/单元本身无页码，可只输出标题）；若“第X章”与章标题上下分两行排版、共用同一页码，请合并为一行“第X章 标题 | 页码”。
 不要添加图片序号、物理页码、分组标题、说明或 Markdown；严格保留原书目录的原始语种与文字（中文、英文、日文、法文、德文等），严禁翻译或改写标题；看不清处用 ?。
+输入图片可能混有封面、扉页、版权页、空白页、插图、序言/前言正文等非目录页面；若当前图片不含目录条目，请在 <TOC_PAGE></TOC_PAGE> 中直接留空，严禁将书名、版权信息、序言正文或地图文字硬编成目录行。
 同一组内跨行或跨图片断开的条目应合并为一行，重复条目只保留一次。
 仅输出目录条目，并包裹在：
 {PAGE_BLOCK_START}
@@ -532,6 +533,8 @@ def extract_stage1_toc_results(
     ordered_images = sorted(toc_images, key=lambda path: int(path.stem.rsplit("_", 1)[-1]))
     if not ordered_images:
         raise RuntimeError("没有可识别的目录图片")
+    if len(ordered_images) > 32:
+        raise RuntimeError(f"待识别目录页数过多 ({len(ordered_images)} > 32)，已中止以免浪费时间和 Token")
 
     ordered_results: list[tuple[int, int, str]] = []
     if local_vl_extractor is not None:
@@ -702,3 +705,35 @@ def recognize_two_stage(
         local_vl_extractor=local_vl_extractor,
     )
     return finalize_stage2_toc_review(ordered_results, work_dir, call_content_llm)
+
+
+def fold_brief_toc_if_present(
+    toc_items: list[tuple[int, str, int]],
+) -> list[tuple[int, str, int]]:
+    """Detect a leading Brief TOC followed by a page-reset Detailed TOC and fold the brief prefix under '简要目录'."""
+    n = len(toc_items)
+    if n < 24:
+        return toc_items
+    max_page = max((p for _lvl, _t, p in toc_items if p > 0), default=0)
+    if max_page < 40:
+        return toc_items
+    max_prefix = min(40, n // 3)
+    best_split: int | None = None
+    for idx in range(4, max_prefix + 1):
+        prev_page = toc_items[idx - 1][2]
+        cur_page = toc_items[idx][2]
+        prefix_max = max(p for _l, _t, p in toc_items[:idx])
+        if prev_page >= int(max_page * 0.55) and prefix_max >= int(max_page * 0.60) and 1 <= cur_page <= 15:
+            if (n - idx) >= max(20, int(idx * 2.2)):
+                best_split = idx
+                break
+    if best_split is None:
+        return toc_items
+    brief = toc_items[:best_split]
+    detailed = toc_items[best_split:]
+    first_page = brief[0][2] if brief else 1
+    folded: list[tuple[int, str, int]] = [(1, "简要目录", first_page)]
+    for lvl, title, page in brief:
+        folded.append((max(2, lvl + 1), title, page))
+    folded.extend(detailed)
+    return folded
